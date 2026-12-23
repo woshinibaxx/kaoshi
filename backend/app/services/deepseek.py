@@ -88,31 +88,72 @@ async def stream_completion(
         "Accept": "text/event-stream",
     }
     timeout = httpx.Timeout(settings.request_timeout, connect=15)
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        async with client.stream(
-            "POST", f"{settings.deepseek_base_url}/chat/completions", json=payload, headers=headers
-        ) as resp:
-            if resp.status_code >= 400:
-                body = (await resp.aread()).decode(errors="ignore")
-                raise RuntimeError(f"上游返回 {resp.status_code}: {body[:300]}")
-            async for line in resp.aiter_lines():
-                if not line or not line.startswith("data:"):
-                    continue
-                data = line[5:].strip()
-                if data == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(data)
-                except json.JSONDecodeError:
-                    continue
-                choices = chunk.get("choices") or []
-                if not choices:
-                    continue
-                delta = choices[0].get("delta") or {}
-                if delta.get("reasoning_content"):
-                    yield ("reasoning", delta["reasoning_content"])
-                if delta.get("content"):
-                    yield ("delta", delta["content"])
+    url = f"{settings.deepseek_base_url}/chat/completions"
+
+    # 上游偶发抖动时重试一次（此刻还没向前端输出任何内容，重试是安全的）
+    resp_cm = None
+    last_exc: Exception | None = None
+    for attempt in (1, 2):
+        client = httpx.AsyncClient(timeout=timeout)
+        try:
+            resp_cm = client.stream("POST", url, json=payload, headers=headers)
+            resp = await resp_cm.__aenter__()
+            break
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            last_exc = exc
+            await client.aclose()
+            if attempt == 1:
+                await asyncio.sleep(1.0)
+                continue
+            raise RuntimeError(
+                f"连接不上模型服务（{settings.deepseek_base_url}），请检查网络或稍后重试"
+            ) from exc
+
+    try:
+        if resp_cm is None or last_exc is not None:
+            raise last_exc or RuntimeError("上游连接失败")
+        if resp.status_code >= 400:
+            body = (await resp.aread()).decode(errors="ignore")
+            raise RuntimeError(_friendly_status(resp.status_code, body))
+        async for line in resp.aiter_lines():
+            if not line or not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                chunk = json.loads(data)
+            except json.JSONDecodeError:
+                continue
+            choices = chunk.get("choices") or []
+            if not choices:
+                continue
+            delta = choices[0].get("delta") or {}
+            if delta.get("reasoning_content"):
+                yield ("reasoning", delta["reasoning_content"])
+            if delta.get("content"):
+                yield ("delta", delta["content"])
+    except httpx.ReadTimeout as exc:
+        raise RuntimeError("模型响应超时，请重试或换用更快的模型") from exc
+    finally:
+        await resp_cm.__aexit__(None, None, None)
+        await client.aclose()
+
+
+def _friendly_status(code: int, body: str) -> str:
+    snippet = body.strip()[:200]
+    table = {
+        401: "API Key 无效或已过期",
+        402: "账户余额不足",
+        403: "无权限访问该模型",
+        404: "模型或接口地址不存在（检查 DEEPSEEK_BASE_URL）",
+        429: "请求过于频繁，已触发限流，请稍后重试",
+        500: "上游服务内部错误",
+        502: "上游网关错误",
+        503: "上游服务暂不可用",
+    }
+    prefix = table.get(code, "上游请求失败")
+    return f"{prefix}（HTTP {code}）：{snippet}"
 
 
 async def _mock_stream(thinking: bool, question: str) -> AsyncIterator[tuple[str, str]]:
