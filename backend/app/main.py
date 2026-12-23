@@ -8,7 +8,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from .config import settings
 from .database import Base, engine, wait_for_db
-from .routers import auth
+from .routers import auth, conversations
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("app")
@@ -34,6 +34,7 @@ app.add_middleware(
 
 # routers 在各 feature 分支中逐步挂载
 app.include_router(auth.router)
+app.include_router(conversations.router)
 
 
 @app.exception_handler(SQLAlchemyError)
