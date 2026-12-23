@@ -29,10 +29,15 @@ def get_model(model_id: str) -> ModelInfo:
 
 
 def _upstream(model_id: str, thinking: bool) -> str:
-    """深度思考走 reasoner，普通模式按模型映射。"""
-    if thinking:
-        return "deepseek-reasoner"
-    return "deepseek-chat" if model_id == "flash" else "deepseek-chat"
+    """逻辑模型 → 上游模型名（默认对接 amr-link 中转站，可用环境变量改回官方命名）。"""
+    return settings.model_pro if model_id == "v4-pro" else settings.model_flash
+
+
+def _thinking_param(thinking: bool) -> dict:
+    """中转站用 OpenAI 兼容的 thinking 开关控制深度思考。"""
+    if settings.thinking_style == "none":
+        return {}
+    return {"thinking": {"type": "enabled" if thinking else "disabled"}}
 
 
 def build_messages(
@@ -75,6 +80,7 @@ async def stream_completion(
         "messages": messages,
         "stream": True,
         "temperature": 0.7,
+        **_thinking_param(thinking),
     }
     headers = {
         "Authorization": f"Bearer {settings.deepseek_api_key}",
