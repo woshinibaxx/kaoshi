@@ -18,3 +18,7 @@ build/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Vite 缓存与 TS 增量构建
+.vite/
+*.tsbuildinfo
