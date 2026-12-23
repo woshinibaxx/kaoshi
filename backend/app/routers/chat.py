@@ -104,7 +104,8 @@ async def chat_stream(payload: schemas.ChatIn, user: models.User = Depends(get_c
                     (reasoning_buf if kind == "reasoning" else content_buf).append(text)
                     yield _sse(kind, {"text": text})
             except Exception as exc:  # noqa: BLE001
-                error = f"生成失败：{exc}"
+                detail = str(exc).strip() or type(exc).__name__
+                error = f"生成失败：{detail}"
                 log.exception("流式生成异常")
                 yield _sse("error", {"message": error})
 
