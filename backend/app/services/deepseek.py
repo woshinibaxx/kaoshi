@@ -23,6 +23,27 @@ SYSTEM_PROMPT = (
     "回答要准确、简洁、有条理，涉及代码与表格时使用 Markdown 语法。"
 )
 
+_WEEKDAYS = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
+
+
+def _now_context() -> str:
+    """把服务器当前时间注入系统提示，避免模型把日期答成训练截止时间。"""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    try:
+        now = datetime.now(ZoneInfo("Asia/Shanghai"))
+    except Exception:  # noqa: BLE001
+        from datetime import timezone, timedelta
+
+        now = datetime.now(timezone(timedelta(hours=8)))
+    return (
+        f"当前时间：{now.year}年{now.month}月{now.day}日 "
+        f"{_WEEKDAYS[now.weekday()]} {now:%H:%M}（北京时间 UTC+8）。"
+        "用户询问今天几号、星期几或涉及时效性的问题时，必须以这个时间为准，"
+        "不要使用你的训练知识截止日期作答。"
+    )
+
 
 def get_model(model_id: str) -> ModelInfo:
     return _MODEL_INDEX.get(model_id, MODELS[0])
@@ -45,7 +66,9 @@ def build_messages(
     user_content: str,
     search_results: list[SearchResult],
 ) -> list[dict]:
-    msgs: list[dict] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    msgs: list[dict] = [
+        {"role": "system", "content": SYSTEM_PROMPT + "\n\n" + _now_context()}
+    ]
     if search_results:
         refs = "\n".join(
             f"[{i + 1}] {r.title}\n链接：{r.url}\n摘要：{r.snippet}" for i, r in enumerate(search_results)
