@@ -27,6 +27,10 @@ class Settings:
         self.deepseek_api_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
         self.deepseek_base_url = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com").rstrip("/")
         self.request_timeout = float(os.getenv("DEEPSEEK_TIMEOUT", "180"))
+        # 上游真实模型名（中转站与官方命名不同，用环境变量切换）
+        self.model_flash = os.getenv("DEEPSEEK_MODEL_FLASH", "deepseek-v4-flash")
+        self.model_pro = os.getenv("DEEPSEEK_MODEL_PRO", "deepseek-v4-pro")
+        self.thinking_style = os.getenv("DEEPSEEK_THINKING_STYLE", "thinking")  # thinking | none
 
         # 联网搜索
         self.search_enabled = os.getenv("SEARCH_ENABLED", "1") == "1"
