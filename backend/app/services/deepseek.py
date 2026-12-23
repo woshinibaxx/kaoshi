@@ -1,0 +1,137 @@
+"""DeepSeek 上游对接：模型注册表 + 流式生成 + 无 Key 时的模拟流。"""
+import asyncio
+import json
+import logging
+from collections.abc import AsyncIterator
+
+import httpx
+
+from ..config import settings
+from ..schemas import ModelInfo, SearchResult
+
+log = logging.getLogger("app.deepseek")
+
+# 逻辑模型 → 上游模型。前端只认识逻辑 id，避免把上游名字写死到界面。
+MODELS = [
+    ModelInfo(id="flash", name="DeepSeek-V4-Flash", desc="轻快响应，适合日常问答", supports_thinking=True),
+    ModelInfo(id="v4-pro", name="DeepSeek-V4-Pro", desc="更强推理，适合复杂任务", supports_thinking=True),
+]
+_MODEL_INDEX = {m.id: m for m in MODELS}
+
+SYSTEM_PROMPT = (
+    "你是 DeepSeek，一个由深度求索公司创造的 AI 助手。"
+    "回答要准确、简洁、有条理，涉及代码与表格时使用 Markdown 语法。"
+)
+
+
+def get_model(model_id: str) -> ModelInfo:
+    return _MODEL_INDEX.get(model_id, MODELS[0])
+
+
+def _upstream(model_id: str, thinking: bool) -> str:
+    """深度思考走 reasoner，普通模式按模型映射。"""
+    if thinking:
+        return "deepseek-reasoner"
+    return "deepseek-chat" if model_id == "flash" else "deepseek-chat"
+
+
+def build_messages(
+    history: list[dict],
+    user_content: str,
+    search_results: list[SearchResult],
+) -> list[dict]:
+    msgs: list[dict] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    if search_results:
+        refs = "\n".join(
+            f"[{i + 1}] {r.title}\n链接：{r.url}\n摘要：{r.snippet}" for i, r in enumerate(search_results)
+        )
+        msgs.append(
+            {
+                "role": "system",
+                "content": (
+                    "下面是刚刚联网检索到的资料，请优先依据资料回答，并在正文中用 [1][2] 形式标注引用；"
+                    "资料不足时明确说明。\n\n" + refs
+                ),
+            }
+        )
+    msgs.extend(history)
+    msgs.append({"role": "user", "content": user_content})
+    return msgs
+
+
+async def stream_completion(
+    model_id: str,
+    thinking: bool,
+    messages: list[dict],
+) -> AsyncIterator[tuple[str, str]]:
+    """产出 (kind, text)，kind ∈ {reasoning, delta}。"""
+    if settings.mock_mode:
+        async for item in _mock_stream(thinking, messages[-1]["content"]):
+            yield item
+        return
+
+    payload = {
+        "model": _upstream(model_id, thinking),
+        "messages": messages,
+        "stream": True,
+        "temperature": 0.7,
+    }
+    headers = {
+        "Authorization": f"Bearer {settings.deepseek_api_key}",
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream",
+    }
+    timeout = httpx.Timeout(settings.request_timeout, connect=15)
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        async with client.stream(
+            "POST", f"{settings.deepseek_base_url}/chat/completions", json=payload, headers=headers
+        ) as resp:
+            if resp.status_code >= 400:
+                body = (await resp.aread()).decode(errors="ignore")
+                raise RuntimeError(f"上游返回 {resp.status_code}: {body[:300]}")
+            async for line in resp.aiter_lines():
+                if not line or not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+                choices = chunk.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta") or {}
+                if delta.get("reasoning_content"):
+                    yield ("reasoning", delta["reasoning_content"])
+                if delta.get("content"):
+                    yield ("delta", delta["content"])
+
+
+async def _mock_stream(thinking: bool, question: str) -> AsyncIterator[tuple[str, str]]:
+    """没有 API Key 时的本地模拟流，保证前端流式 / Markdown 渲染可验证。"""
+    if thinking:
+        chain = (
+            f"用户的问题是「{question[:40]}」。\n"
+            "1. 先判断问题类型：属于知识问答 / 代码 / 方案建议。\n"
+            "2. 拆解要点，确认需要给出的结论与依据。\n"
+            "3. 组织回答结构：结论先行，再补充步骤与示例。\n"
+            "（当前为模拟思考过程，配置 DEEPSEEK_API_KEY 后将输出真实思维链）"
+        )
+        for i in range(0, len(chain), 6):
+            await asyncio.sleep(0.02)
+            yield ("reasoning", chain[i : i + 6])
+
+    answer = (
+        f"关于「{question[:40]}」，这里是 **模拟流式** 回答示例。\n\n"
+        "## 要点\n"
+        "1. 逐字返回，验证 SSE 增量渲染\n"
+        "2. 支持 Markdown：`行内代码`、列表、表格\n\n"
+        "| 能力 | 状态 |\n| --- | --- |\n| SSE 流式 | ✅ |\n| 深度思考 | ✅ |\n| 联网搜索 | ✅ |\n| 模型切换 | ✅ |\n\n"
+        "```python\nasync def hello():\n    print('stream ok')\n```\n\n"
+        "> 提示：在 `backend/.env` 填入 `DEEPSEEK_API_KEY` 即可切换真实模型。"
+    )
+    for i in range(0, len(answer), 5):
+        await asyncio.sleep(0.015)
+        yield ("delta", answer[i : i + 5])
